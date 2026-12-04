@@ -1,5 +1,5 @@
 name: Measure Linux CLI minsizerel
-run-name: CLI release vs minsizerel on 78f9294235f0
+run-name: CLI minsizerel only on 78f9294235f0
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ jobs:
   measure:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +39,7 @@ jobs:
           ref: fbd2385a625b3ad81ce6099d3b0ce53f8409c66a
           persist-credentials: false
 
-      - name: Build, check strip, and measure three variants
+      - name: Build and measure minsizerel
         shell: bash
         env:
           CLI_TARGET: ${{ matrix.target }}
@@ -52,28 +52,21 @@ jobs:
           test "$(git rev-parse HEAD)" = "$MEASUREMENT_SHA"
           mkdir -p "$RUNNER_TEMP/cli-size"
           printf '| Variant | Shipped ELF bytes |\n|---|---:|\n' >> "$GITHUB_STEP_SUMMARY"
-          for variant in release release-icf minsizerel; do
-            preset="$variant"
-            extra_flags=()
-            if [[ "$variant" == release-icf ]]; then
-              preset=release
-              extra_flags+=(-DLINKER_ICF=yes)
-            fi
-            result_dir="$RUNNER_TEMP/cli-size/$variant"
-            ./ya make --build "$preset" "$CLI_TARGET" --target-platform "$CLI_PLATFORM" -DUSE_SSE4=no -DYDB_CLI_AI_INCLUDE_DOCS=yes "${extra_flags[@]}" --output "$result_dir" 2>&1 | tail -100
-            binary="$result_dir/$CLI_TARGET/ydb"
-            test -f "$binary"
-            elf_type=$(file -L "$binary")
-            printf '%s\n' "$elf_type"
-            [[ "$elf_type" == *"ELF 64-bit"* && "$elf_type" == *"$CLI_ELF_ARCH"* && "$elf_type" == *", stripped"* ]]
-            elf_sections=$(readelf --wide --sections "$binary")
-            if grep -Eq '\.debug_|[[:space:]]\.symtab[[:space:]]' <<< "$elf_sections"; then
-              printf 'Unexpected debug or static symbol sections in %s\n' "$variant" >&2
-              exit 1
-            fi
-            "$binary" --help > /dev/null
-            bytes=$(stat -Lc '%s' "$binary")
-            test "$bytes" -gt 0
-            printf '| %s | %s |\n' "$variant" "$bytes" >> "$GITHUB_STEP_SUMMARY"
-            printf 'CLI_MINSIZE %s %s %s %s\n' "$CLI_LABEL" "$variant" "$MEASUREMENT_SHA" "$bytes"
-          done
+          variant=minsizerel
+          result_dir="$RUNNER_TEMP/cli-size/$variant"
+          ./ya make --build minsizerel "$CLI_TARGET" --target-platform "$CLI_PLATFORM" -DUSE_SSE4=no -DYDB_CLI_AI_INCLUDE_DOCS=yes --output "$result_dir" 2>&1 | tail -100
+          binary="$result_dir/$CLI_TARGET/ydb"
+          test -f "$binary"
+          elf_type=$(file -L "$binary")
+          printf '%s\n' "$elf_type"
+          [[ "$elf_type" == *"ELF 64-bit"* && "$elf_type" == *"$CLI_ELF_ARCH"* && "$elf_type" == *", stripped"* ]]
+          elf_sections=$(readelf --wide --sections "$binary")
+          if grep -Eq '\.debug_|[[:space:]]\.symtab[[:space:]]' <<< "$elf_sections"; then
+            printf 'Unexpected debug or static symbol sections in %s\n' "$variant" >&2
+            exit 1
+          fi
+          "$binary" --help > /dev/null
+          bytes=$(stat -Lc '%s' "$binary")
+          test "$bytes" -gt 0
+          printf '| %s | %s |\n' "$variant" "$bytes" >> "$GITHUB_STEP_SUMMARY"
+          printf 'CLI_MINSIZE %s %s %s %s\n' "$CLI_LABEL" "$variant" "$MEASUREMENT_SHA" "$bytes"
