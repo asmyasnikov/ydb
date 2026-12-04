@@ -1,5 +1,5 @@
-name: Measure Linux CLI ICF
-run-name: CLI ICF A/B on 85cc7a9d44eb
+name: Measure Linux CLI minsizerel
+run-name: CLI release vs minsizerel on 78f9294235f0
 
 on:
   workflow_dispatch:
@@ -9,55 +9,71 @@ permissions:
 
 jobs:
   measure:
-    name: Linux x86-64 ${{ matrix.label }}
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: standard-cli
+          - label: standard-cli-x86-64
             target: ydb/apps/ydb
-          - label: experimental-cli
+            runner: ubuntu-24.04
+            platform: DEFAULT-LINUX-X86_64
+            elf: x86-64
+          - label: experimental-cli-x86-64
             target: ydb/apps/ydb/experimental/ydb
+            runner: ubuntu-24.04
+            platform: DEFAULT-LINUX-X86_64
+            elf: x86-64
+          - label: standard-cli-arm64
+            target: ydb/apps/ydb
+            runner: ubuntu-24.04-arm
+            platform: DEFAULT-LINUX-AARCH64
+            elf: aarch64
     steps:
-      - name: Checkout the PR merge commit and its parents
+      - name: Checkout the proposed PR merge commit
         uses: actions/checkout@v5
         with:
           repository: ydb-platform/ydb
-          ref: bec80b1e007a18e462df2089463e8581631d8828
-          fetch-depth: 2
+          ref: fbd2385a625b3ad81ce6099d3b0ce53f8409c66a
           persist-credentials: false
 
-      - name: Build and measure both variants
+      - name: Build, check strip, and measure three variants
         shell: bash
         env:
-          BASE_SHA: 4872290b361bbd3d0a6b6fdc3c9c5579fceb042a
-          MERGE_SHA: bec80b1e007a18e462df2089463e8581631d8828
           CLI_TARGET: ${{ matrix.target }}
+          CLI_PLATFORM: ${{ matrix.platform }}
+          CLI_ELF_ARCH: ${{ matrix.elf }}
+          CLI_LABEL: ${{ matrix.label }}
+          MEASUREMENT_SHA: fbd2385a625b3ad81ce6099d3b0ce53f8409c66a
         run: |
           set -euo pipefail
-          test "$(git rev-parse "$MERGE_SHA^1")" = "$BASE_SHA"
-          test "$(git diff --name-only "$BASE_SHA" "$MERGE_SHA" | sort)" = "$(printf '%s\n' ydb/apps/ydb/experimental/ydb/ya.make ydb/apps/ydb/ya.make)"
-          mkdir -p "$RUNNER_TEMP/icf-results"
-          printf '| Variant | ELF bytes | Stripped bytes |\n|---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
-          for variant in base icf; do
-            sha="$BASE_SHA"
-            if [[ "$variant" == icf ]]; then
-              sha="$MERGE_SHA"
+          test "$(git rev-parse HEAD)" = "$MEASUREMENT_SHA"
+          mkdir -p "$RUNNER_TEMP/cli-size"
+          printf '| Variant | Shipped ELF bytes |\n|---|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+          for variant in release release-icf minsizerel; do
+            preset="$variant"
+            extra_flags=()
+            if [[ "$variant" == release-icf ]]; then
+              preset=release
+              extra_flags+=(-DLINKER_ICF=yes)
             fi
-            git -c advice.detachedHead=false checkout --detach "$sha"
-            result_dir="$RUNNER_TEMP/icf-results/$variant"
-            ./ya make --build relwithdebinfo -DDEBUGINFO_LINES_ONLY -DCONSISTENT_DEBUG --output "$result_dir" "$CLI_TARGET" 2>&1 | tail -100
+            result_dir="$RUNNER_TEMP/cli-size/$variant"
+            ./ya make --build "$preset" "$CLI_TARGET" --target-platform "$CLI_PLATFORM" -DUSE_SSE4=no -DYDB_CLI_AI_INCLUDE_DOCS=yes "${extra_flags[@]}" --output "$result_dir" 2>&1 | tail -100
             binary="$result_dir/$CLI_TARGET/ydb"
             test -f "$binary"
             elf_type=$(file -L "$binary")
             printf '%s\n' "$elf_type"
-            [[ "$elf_type" == *"ELF 64-bit"* && "$elf_type" == *"x86-64"* ]]
-            raw=$(wc -c < "$binary" | tr -d '[:space:]')
-            stripped=$(./ya tool strip "$binary" -o - | wc -c | tr -d '[:space:]')
-            test "$raw" -gt 0
-            test "$stripped" -gt 0
-            printf '| %s | %s | %s |\n' "$variant" "$raw" "$stripped" >> "$GITHUB_STEP_SUMMARY"
-            printf 'ICF_SIZE %s %s %s %s %s\n' "$CLI_TARGET" "$variant" "$sha" "$raw" "$stripped"
+            [[ "$elf_type" == *"ELF 64-bit"* && "$elf_type" == *"$CLI_ELF_ARCH"* && "$elf_type" == *", stripped"* ]]
+            elf_sections=$(readelf --wide --sections "$binary")
+            if grep -Eq '\.debug_|[[:space:]]\.symtab[[:space:]]' <<< "$elf_sections"; then
+              printf 'Unexpected debug or static symbol sections in %s\n' "$variant" >&2
+              exit 1
+            fi
+            "$binary" --help > /dev/null
+            bytes=$(stat -Lc '%s' "$binary")
+            test "$bytes" -gt 0
+            printf '| %s | %s |\n' "$variant" "$bytes" >> "$GITHUB_STEP_SUMMARY"
+            printf 'CLI_MINSIZE %s %s %s %s\n' "$CLI_LABEL" "$variant" "$MEASUREMENT_SHA" "$bytes"
           done
