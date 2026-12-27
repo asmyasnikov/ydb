@@ -3,6 +3,7 @@
 # Only /ydb is replaced; timeout, flock, procfs and Docker restart are real.
 set -Eeuo pipefail
 : "${IMAGE:?Set IMAGE to the Docker image under test}"
+export EXPECTED_ARCH=${EXPECTED_ARCH:-amd64}
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TEST_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/local-ydb-healthcheck.XXXXXX")
@@ -292,7 +293,7 @@ test_read_only_cache() {
     probe readiness
     # Seed the frozen volume through a writer container; the probe sees it read-only.
     shell 'cat /dev/shm/ydb_health/last_readiness_ok' |
-        docker run --rm -i --pull never --platform linux/amd64 --network none --no-healthcheck --entrypoint bash \
+        docker run --rm -i --pull never --platform "linux/${EXPECTED_ARCH}" --network none --no-healthcheck --entrypoint bash \
             --volume "${frozen_volume}:/state" "$IMAGE" \
             -ec 'cat >/state/last_readiness_ok'
     shell ': >/tmp/fixture/calls'
@@ -359,7 +360,7 @@ for mode in writable read-only masked-uptime; do
     create_volume "$fixture_volume"
     create_volume "$frozen_volume"
     register_container "$container"
-    command=(docker run -d --pull never --platform linux/amd64 --network none --no-healthcheck --entrypoint sleep --name "$container")
+    command=(docker run -d --pull never --platform "linux/${EXPECTED_ARCH}" --network none --no-healthcheck --entrypoint sleep --name "$container")
     if [[ "$mode" == read-only ]]; then command+=(--read-only); fi
     if [[ "$mode" == masked-uptime ]]; then
         command+=(--mount type=bind,src=/dev/null,dst=/proc/uptime,readonly)

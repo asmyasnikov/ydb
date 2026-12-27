@@ -4,6 +4,7 @@ set -Eeuo pipefail
 
 : "${IMAGE:?Set IMAGE to the Docker image under test}"
 : "${EXPECTED_REVISION:?Set EXPECTED_REVISION to the ydbd Git revision}"
+export EXPECTED_ARCH=${EXPECTED_ARCH:-amd64}
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TEST_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/local-ydb-acceptance.XXXXXX")

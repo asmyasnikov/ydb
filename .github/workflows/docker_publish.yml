@@ -24,7 +24,7 @@ on:
         type: string
         required: true
         default: trunk
-        description: "docker image tag"
+        description: "Docker image tag (experimental-arm64 runs native acceptance and saves an artifact only)"
 
 permissions:
   contents: read
@@ -32,6 +32,7 @@ permissions:
 
 jobs:
   build:
+    if: inputs.image_tag != 'experimental-arm64'
     runs-on: [self-hosted, auto-provisioned]
     steps:
       - name: Clean ya cache on the runner
@@ -151,3 +152,106 @@ jobs:
             fi
             docker push "$tag"
           done <<< "$IMAGE_TAGS"
+
+  cross-build-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.image_tag == 'experimental-arm64'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ydbd
+            ref: ${{ inputs.ydbd_git_ref }}
+            binary: ydb/apps/ydbd/ydbd
+            flags: -DFORCE_VCS_INFO_UPDATE -DMKQL_DISABLE_CODEGEN=1
+          - name: local_ydb
+            ref: ${{ inputs.local_ydb_git_ref }}
+            binary: ydb/public/tools/local_ydb/local_ydb
+            flags: -DNO_EXPORT_DYNAMIC_SYMBOLS=yes
+    steps:
+      - name: Free space on the disposable GitHub runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h .
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Cross-compile ${{ matrix.name }} for Linux ARM64
+        shell: bash
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          ./ya make --target-platform=DEFAULT-LINUX-AARCH64 --build=minsizerel -T \
+            -DDEBUGINFO_LINES_ONLY --link-threads 1 ${{ matrix.flags }} \
+            -C "$BINARY" -o "$RUNNER_TEMP/out"
+          dest="$RUNNER_TEMP/builder/ydbwork/out/$BINARY"
+          mkdir -p "$(dirname "$dest")"
+          ./ya tool strip -o "$dest" "$RUNNER_TEMP/out/$BINARY"
+          readelf -h "$dest" | grep 'Machine:.*AArch64'
+          git rev-parse HEAD > "$RUNNER_TEMP/builder/${{ matrix.name }}.revision"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arm64-binary-${{ matrix.name }}
+          path: ${{ runner.temp }}/builder/
+          if-no-files-found: error
+          retention-days: 1
+
+  test-arm64:
+    needs: cross-build-arm64
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    env:
+      IMAGE: local-ydb:experimental-arm64
+      EXPECTED_ARCH: arm64
+      ACCEPTANCE_ARTIFACTS: ${{ github.workspace }}/acceptance-artifacts
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.dockerfile_branch }}
+          path: main
+          persist-credentials: false
+          sparse-checkout: .github/docker
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow
+          persist-credentials: false
+          sparse-checkout: .github/docker/tests
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: arm64-binary-*
+          merge-multiple: true
+          path: builder
+      - name: Package the cross-compiled binaries on native ARM64
+        run: |
+          test "$(uname -m)" = aarch64
+          chmod +x builder/ydbwork/out/ydb/apps/ydbd/ydbd \
+            builder/ydbwork/out/ydb/public/tools/local_ydb/local_ydb
+          revision=$(cat builder/ydbd.revision)
+          docker buildx build --platform linux/arm64 --load --provenance=false \
+            --build-context builder=./builder -f main/.github/docker/Dockerfile \
+            --label "ydb.revision=$revision" --label "org.opencontainers.image.revision=$revision" \
+            -t "$IMAGE" .
+          docker run --rm --pull never --entrypoint /ydbd "$IMAGE" -V
+      - name: Run Docker acceptance tests
+        run: EXPECTED_REVISION=$(cat builder/ydbd.revision) bash workflow/.github/docker/tests/run_acceptance_tests.sh
+      - name: Upload Docker acceptance diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-acceptance-arm64
+          path: ${{ env.ACCEPTANCE_ARTIFACTS }}
+          if-no-files-found: ignore
+      - name: Save accepted image
+        run: docker image save "$IMAGE" -o "$RUNNER_TEMP/local-ydb-experimental-arm64.tar"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: local-ydb-experimental-arm64
+          path: ${{ runner.temp }}/local-ydb-experimental-arm64.tar
+          if-no-files-found: error
+          retention-days: 7
