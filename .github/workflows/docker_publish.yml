@@ -25,6 +25,9 @@ on:
         required: true
         default: trunk
         description: "Docker image tag (experimental-arm64 runs native acceptance and saves an artifact only)"
+      arm64_ydbd_run_id:
+        type: string
+        description: "Optional experimental-arm64 run ID to reuse ydbd from the same Git revision"
 
 permissions:
   contents: read
@@ -156,6 +159,7 @@ jobs:
   cross-build-arm64:
     if: github.event_name == 'workflow_dispatch' && inputs.image_tag == 'experimental-arm64'
     permissions:
+      actions: read
       contents: read
     runs-on: ubuntu-24.04
     strategy:
@@ -180,7 +184,17 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           persist-credentials: false
+      - name: Reuse the ARM64 server from an earlier experiment
+        id: restore
+        if: matrix.name == 'ydbd' && inputs.arm64_ydbd_run_id
+        uses: actions/download-artifact@v6
+        with:
+          name: arm64-binary-ydbd
+          run-id: ${{ inputs.arm64_ydbd_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/builder
       - name: Cross-compile ${{ matrix.name }} for Linux ARM64
+        if: steps.restore.outcome == 'skipped'
         shell: bash
         env:
           BINARY: ${{ matrix.binary }}
@@ -191,8 +205,11 @@ jobs:
           dest="$RUNNER_TEMP/builder/ydbwork/out/$BINARY"
           mkdir -p "$(dirname "$dest")"
           ./ya tool strip -o "$dest" "$RUNNER_TEMP/out/$BINARY"
-          readelf -h "$dest" | grep 'Machine:.*AArch64'
           git rev-parse HEAD > "$RUNNER_TEMP/builder/${{ matrix.name }}.revision"
+      - name: Verify revision and ELF architecture
+        run: |
+          test "$(cat "$RUNNER_TEMP/builder/${{ matrix.name }}.revision")" = "$(git rev-parse HEAD)"
+          readelf -h "$RUNNER_TEMP/builder/ydbwork/out/${{ matrix.binary }}" | grep 'Machine:.*AArch64'
       - uses: actions/upload-artifact@v7
         with:
           name: arm64-binary-${{ matrix.name }}

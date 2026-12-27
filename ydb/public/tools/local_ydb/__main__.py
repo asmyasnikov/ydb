@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 import argparse
 import os
+import sys
 
 from ydb.public.tools.lib import cmds
 
 
 def deploy_local(arguments):
-    table_service_config = None
+    table_service_config = {}
     if os.getenv('YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION') == 'true':
-        table_service_config = {'enable_strict_serializable_isolation': True}
+        table_service_config['enable_strict_serializable_isolation'] = True
+    if sys.platform == 'linux' and os.uname().machine == 'aarch64':
+        # MiniKQL still targets x86_64 when compiling frequently used patterns.
+        table_service_config['enable_async_computation_pattern_compilation'] = False
 
     cmds.deploy(
         arguments,

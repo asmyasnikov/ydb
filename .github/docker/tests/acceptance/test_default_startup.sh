@@ -29,6 +29,13 @@ test_default_startup() {
     assert_sql_contains "$container" \
         'SELECT value FROM acceptance_default WHERE id = 1;' \
         'default-ok'
+    if [[ "$EXPECTED_ARCH" == arm64 ]]; then
+        scenario "repeated aggregates beyond the MiniKQL compilation threshold"
+        local attempt
+        for attempt in {1..25}; do
+            assert_sql_contains "$container" 'SELECT SUM(id) AS total FROM acceptance_default;' '1'
+        done
+    fi
     run_sql "$container" 'DROP TABLE acceptance_default;'
     assert_logs_contain "$container" '[ydb|init] Starting YDB...'
 
