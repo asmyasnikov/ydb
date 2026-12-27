@@ -21,7 +21,7 @@ jobs:
           path: main
           persist-credentials: false
           sparse-checkout: .github/docker
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           run-id: 52154201770
           github-token: ${{ github.token }}
@@ -129,7 +129,7 @@ jobs:
           sparse-checkout: |
             .github/docker/tests
 
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           merge-multiple: true
@@ -159,7 +159,7 @@ jobs:
         ports:
           - 127.0.0.1:5000:5000
     steps:
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           merge-multiple: true
