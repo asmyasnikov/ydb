@@ -1,8 +1,6 @@
-name: Publish docker image
+name: Verify native local-ydb packaging
 
 on:
-  schedule:
-    - cron: "0 3 * * *"  # At 03:00 every day
   workflow_dispatch:
     inputs:
       ydbd_git_ref:
@@ -54,8 +52,8 @@ jobs:
 
   binaries:
     needs: resolve
-    runs-on: [self-hosted, auto-provisioned]
-    timeout-minutes: 720
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -64,9 +62,6 @@ jobs:
       amd64: ${{ matrix.arch == 'amd64' && steps.upload.outputs.artifact-id || '' }}
       arm64: ${{ matrix.arch == 'arm64' && steps.upload.outputs.artifact-id || '' }}
     steps:
-      - name: Clean ya cache on the runner
-        run: rm -rf -- ~/.ya
-
       - name: Checkout .github
         uses: actions/checkout@v5
         with:
@@ -76,19 +71,35 @@ jobs:
           sparse-checkout: |
             .github
 
-      - name: Checkout repository for build ydbd
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.ydbd }}
-          path: ydbd
-          persist-credentials: false
-
-      - name: Checkout repository for build local_ydb binary
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.local_ydb }}
-          path: local_ydb
-          persist-credentials: false
+      - name: Supply binaries from the pinned multi-platform image and check the cache mount
+        run: |
+          mkdir ydbd local_ydb
+          image=ydbplatform/local-ydb@sha256:f9f44311273f7527bdf84a669a96bdf83b69e4250ecffc26d30435db0c66531b
+          cid=$(docker create --platform linux/${{ matrix.arch }} "$image")
+          docker cp "$cid:/ydbd" ydbd/${{ matrix.arch }}
+          docker cp "$cid:/local_ydb" local_ydb/${{ matrix.arch }}
+          docker rm "$cid"
+          file ydbd/* local_ydb/*
+          cat > ydbd/ya <<'SH'
+          #!/bin/bash
+          set -eu
+          grep -q ' /root/.ya ' /proc/self/mountinfo
+          if [[ $1 == tool && $2 == strip ]]; then test -x "$3"; exit; fi
+          case "$2" in
+            --target-platform=DEFAULT-LINUX-X86_64) arch=amd64 ;;
+            --target-platform=DEFAULT-LINUX-AARCH64) arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          while [[ "$1" != -C ]]; do shift; done
+          if [[ $PWD == /ydbwork/ydbd ]]; then
+            echo "$arch" > /root/.ya/check-arch
+          else
+            test "$(cat /root/.ya/check-arch)" = "$arch"
+          fi
+          install -D "$arch" "$4/$2"
+          SH
+          chmod +x ydbd/ya
+          cp ydbd/ya local_ydb/ya
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@v4
@@ -102,8 +113,6 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=${{ runner.temp }}/binaries
           provenance: false
-          cache-from: type=s3,name=local_ydb_${{ matrix.arch }},region=ru-central1,bucket=${{ vars.AWS_BUCKET }},endpoint_url=${{ vars.AWS_ENDPOINT }},access_key_id=${{ secrets.AWS_KEY_ID }},secret_access_key=${{ secrets.AWS_KEY_VALUE }}
-          cache-to: type=s3,name=local_ydb_${{ matrix.arch }},region=ru-central1,bucket=${{ vars.AWS_BUCKET }},endpoint_url=${{ vars.AWS_ENDPOINT }},access_key_id=${{ secrets.AWS_KEY_ID }},secret_access_key=${{ secrets.AWS_KEY_VALUE }},mode=max
 
       - name: Save binaries
         id: upload
@@ -116,11 +125,23 @@ jobs:
 
   build:
     needs: [resolve, binaries]
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: local-ydb:acceptance
+      DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
+      EXPECTED_REVISION: ${{ needs.resolve.outputs.ydbd }}
     outputs:
-      revision: ${{ needs.resolve.outputs.ydbd }}
+      amd64: ${{ matrix.arch == 'amd64' && steps.upload.outputs.artifact-id || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.upload.outputs.artifact-id || '' }}
       tags: ${{ steps.meta.outputs.tags }}
-      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Checkout .github
         uses: actions/checkout@v5
@@ -133,14 +154,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.binaries.outputs.amd64 }},${{ needs.binaries.outputs.arm64 }}
+          artifact-ids: ${{ needs.binaries.outputs[matrix.arch] }}
           path: binaries
           merge-multiple: true
-
-      - name: Set up QEMU for the ARM64 runtime stage
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@v4
@@ -150,8 +166,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: |
-            ghcr.io/${{ github.repository_owner }}/local-ydb
-            ${{ vars.DOCKER_HUB_REPOSITORY && vars.DOCKER_HUB_REPOSITORY || '' }}
+            localhost:5000/one/local-ydb
+            localhost:5000/two/local-ydb
           labels: |
             ydb.revision=${{ needs.resolve.outputs.ydbd }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.ydbd }}
@@ -165,37 +181,11 @@ jobs:
           context: .
           file: main/.github/docker/Dockerfile
           build-contexts: binaries=./binaries
-          outputs: type=oci,dest=${{ runner.temp }}/local-ydb.tar
+          outputs: type=oci,dest=${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar
           labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           provenance: false
 
-      - name: Save multi-platform image
-        id: upload
-        uses: actions/upload-artifact@v7
-        with:
-          name: local-ydb-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/local-ydb.tar
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-
-  acceptance:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    env:
-      IMAGE: local-ydb:acceptance
-      DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
-      EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
-    steps:
       - name: Checkout Docker acceptance tests
         uses: actions/checkout@v5
         with:
@@ -205,13 +195,17 @@ jobs:
           sparse-checkout: |
             .github/docker/tests
 
-      - uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
-          merge-multiple: true
-
       - name: Load the native image
-        run: skopeo copy oci-archive:local-ydb.tar "docker-daemon:$IMAGE"
+        run: skopeo copy oci-archive:${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar "docker-daemon:$IMAGE"
+
+      - name: Check native runtime and package installation
+        run: |
+          test "$(docker version --format '{{.Server.Arch}}')" = "${{ matrix.arch }}"
+          docker run --rm --entrypoint sh "$IMAGE" -ec '
+            test -z "$(dpkg --audit)"
+            test -z "$(find / -xdev -type f -name "*.core" -print)"
+            /sbin/ldconfig -p | grep libaio
+          '
 
       - name: Run Docker acceptance tests
         env:
@@ -226,34 +220,49 @@ jobs:
           path: ${{ runner.temp }}/local-ydb-acceptance
           if-no-files-found: ignore
 
+      - name: Save the accepted image
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: local-ydb-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
-    needs: [build, acceptance]
+    needs: build
     runs-on: ubuntu-24.04
-    permissions:
-      packages: write
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 127.0.0.1:5000:5000
     steps:
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
+          artifact-ids: ${{ needs.build.outputs.amd64 }},${{ needs.build.outputs.arm64 }}
           merge-multiple: true
 
-      - name: Log in to the Container registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Assemble the multi-platform image
+        run: |
+          buildah manifest create local-ydb oci-archive:local-ydb-amd64.tar oci-archive:local-ydb-arm64.tar
+          buildah manifest push --all --format oci local-ydb oci-archive:local-ydb.tar
 
-      - name: Log in to the Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ vars.DOCKER_HUB_USER_NAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+      - name: Check manifest digests
+        run: |
+          skopeo inspect --raw oci-archive:local-ydb.tar | tee index.json
+          for arch in amd64 arm64; do
+            want=$(skopeo inspect --raw "oci-archive:local-ydb-$arch.tar" | sha256sum | cut -d ' ' -f1)
+            jq -e --arg arch "$arch" --arg digest "sha256:$want" '.manifests[] | select(.platform.architecture == $arch and .platform.os == "linux") | .digest == $digest' index.json
+          done
 
       - name: Push the accepted multi-platform image
         env:
           IMAGE_TAGS: ${{ needs.build.outputs.tags }}
         run: |
           while IFS= read -r tag; do
-            skopeo copy --all --preserve-digests oci-archive:local-ydb.tar "docker://$tag"
+            skopeo copy --dest-tls-verify=false --all --preserve-digests oci-archive:local-ydb.tar "docker://$tag"
+            skopeo inspect --tls-verify=false --raw "docker://$tag" | jq -e '[.manifests[].platform.architecture] | sort == ["amd64","arm64"]'
+            cmp <(skopeo inspect --raw oci-archive:local-ydb.tar) <(skopeo inspect --tls-verify=false --raw "docker://$tag")
           done <<< "$IMAGE_TAGS"
