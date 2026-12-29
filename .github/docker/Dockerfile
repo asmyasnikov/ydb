@@ -18,7 +18,8 @@ FROM build-${TARGETARCH} AS builder
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
 RUN --mount=type=cache,target=/root/.ya \
-    ./ya make --target-platform="$YA_PLATFORM" -r -T -DFORCE_VCS_INFO_UPDATE \
+    git branch pr65377/26.3.1.32 HEAD \
+    && ./ya make --target-platform="$YA_PLATFORM" -r -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
